@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -38,6 +39,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -116,8 +118,13 @@ fun CellHealthApp(
     var history by remember { mutableStateOf(storage.getHistory()) }
     var session by remember { mutableStateOf(ChargeSessionState()) }
 
+    // Live 15-second on-demand battery test state
+    var isTesting by remember { mutableStateOf(false) }
+    var testProgress by remember { mutableFloatStateOf(0f) }
+    var testStageLabel by remember { mutableStateOf("Ready to scan") }
+    var liveTestResult by remember { mutableStateOf<LiveTestResult?>(null) }
+
     val wattHistory = remember { mutableStateListOf<Float>() }
-    val tempHistory = remember { mutableStateListOf<Float>() }
 
     LaunchedEffect(useRatedCapacity, session.isActive) {
         while (true) {
@@ -126,9 +133,6 @@ fun CellHealthApp(
 
             wattHistory.add(latest.powerWatts)
             if (wattHistory.size > 30) wattHistory.removeAt(0)
-
-            tempHistory.add(latest.temperatureC)
-            if (tempHistory.size > 30) tempHistory.removeAt(0)
 
             if (session.isActive) {
                 session = session.copy(
@@ -142,14 +146,63 @@ fun CellHealthApp(
         }
     }
 
-    val effectiveFullMah = calibratedAvgMah ?: snapshot.instantEstimatedFullMah
-    val effectiveHealthPct = effectiveFullMah?.let {
-        ((it.toFloat() / snapshot.designCapacityMah.toFloat()) * 100f).coerceIn(1f, 105f)
+    fun startLiveHealthTest() {
+        if (isTesting) return
+        scope.launch {
+            isTesting = true
+            testProgress = 0f
+            val totalSamples = 30 // 30 samples x 500ms = 15 seconds
+            val samples = ArrayList<BatterySnapshot>(totalSamples)
+
+            for (i in 1..totalSamples) {
+                val sample = reader.readSnapshot(useRatedCapacity)
+                samples.add(sample)
+                snapshot = sample
+                testProgress = i.toFloat() / totalSamples.toFloat()
+                testStageLabel = when {
+                    i <= 8 -> "Sampling coulomb counter (${i}/${totalSamples})..."
+                    i <= 16 -> "Analyzing voltage curve & load sag..."
+                    i <= 23 -> "Reading kernel cycle count & current..."
+                    else -> "Checking thermal stability & computing health..."
+                }
+                delay(500L)
+            }
+
+            val result = LiveBatteryAnalyzer.analyze(
+                samples = samples,
+                calibratedAvgMah = calibratedAvgMah
+            )
+            liveTestResult = result
+            storage.addHistoryEntry(
+                HealthHistoryEntry(
+                    timestampMs = result.timestampMs,
+                    healthPercent = result.finalHealthPercent,
+                    estimatedFullMah = result.estimatedFullMah,
+                    cycleCount = result.cycleCount,
+                    temperatureC = result.avgTempC,
+                    source = "Live 15s Test"
+                )
+            )
+            history = storage.getHistory()
+            isTesting = false
+            testStageLabel = "Test complete"
+            snackbarHostState.showSnackbar(
+                "Live Test Result: ${result.finalHealthPercent.roundToInt()}% (${result.estimatedFullMah} mAh)"
+            )
+        }
     }
-    val healthSourceLabel = if (calibratedAvgMah != null) {
-        "Calibrated ($calibratedSampleCount session${if (calibratedSampleCount == 1) "" else "s"})"
-    } else {
-        "Live Coulomb Estimate"
+
+    val effectiveFullMah = liveTestResult?.estimatedFullMah
+        ?: calibratedAvgMah
+        ?: snapshot.instantEstimatedFullMah
+    val effectiveHealthPct = liveTestResult?.finalHealthPercent
+        ?: effectiveFullMah?.let {
+            ((it.toFloat() / snapshot.designCapacityMah.toFloat()) * 100f).coerceIn(1f, 105f)
+        }
+    val healthSourceLabel = when {
+        liveTestResult != null -> "Live 15s Multi-Parameter Test"
+        calibratedAvgMah != null -> "Calibrated ($calibratedSampleCount session${if (calibratedSampleCount == 1) "" else "s"})"
+        else -> "Live Coulomb Estimate"
     }
 
     Scaffold(
@@ -206,40 +259,21 @@ fun CellHealthApp(
                     healthSourceLabel = healthSourceLabel,
                     useRatedCapacity = useRatedCapacity,
                     wattHistory = wattHistory,
+                    isTesting = isTesting,
+                    testProgress = testProgress,
+                    testStageLabel = testStageLabel,
+                    liveTestResult = liveTestResult,
+                    onRunLiveTest = { startLiveHealthTest() },
                     onToggleDesignBasis = {
                         val next = !useRatedCapacity
                         useRatedCapacity = next
+                        liveTestResult = null
                         storage.saveUseRatedCapacity(next)
                         snapshot = reader.readSnapshot(next)
-                    },
-                    onSaveCheckIn = {
-                        val mah = effectiveFullMah
-                        val pct = effectiveHealthPct
-                        if (mah != null && pct != null) {
-                            storage.addHistoryEntry(
-                                HealthHistoryEntry(
-                                    timestampMs = System.currentTimeMillis(),
-                                    healthPercent = pct,
-                                    estimatedFullMah = mah,
-                                    cycleCount = snapshot.cycleCount,
-                                    temperatureC = snapshot.temperatureC,
-                                    source = "Check-In"
-                                )
-                            )
-                            history = storage.getHistory()
-                            scope.launch {
-                                snackbarHostState.showSnackbar("Saved check-in: ${pct.roundToInt()}% ($mah mAh)")
-                            }
-                        } else {
-                            scope.launch {
-                                snackbarHostState.showSnackbar("Waiting for fuel-gauge reading...")
-                            }
-                        }
                     }
                 )
             } else {
                 CalibrateAndLogTab(
-                    snapshot = snapshot,
                     session = session,
                     history = history,
                     onStartSession = {
@@ -290,6 +324,7 @@ fun CellHealthApp(
                         history = emptyList()
                         calibratedAvgMah = null
                         calibratedSampleCount = 0
+                        liveTestResult = null
                         scope.launch {
                             snackbarHostState.showSnackbar("History & calibration samples cleared.")
                         }
@@ -318,7 +353,7 @@ private fun TabSwitcher(
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         val tabs = listOf(
-            "Overview",
+            "Live Test",
             if (sessionActive) "Calibrate • Live" else "Calibrate & Log"
         )
         tabs.forEachIndexed { index, title ->
@@ -351,9 +386,22 @@ private fun OverviewTab(
     healthSourceLabel: String,
     useRatedCapacity: Boolean,
     wattHistory: List<Float>,
-    onToggleDesignBasis: () -> Unit,
-    onSaveCheckIn: () -> Unit
+    isTesting: Boolean,
+    testProgress: Float,
+    testStageLabel: String,
+    liveTestResult: LiveTestResult?,
+    onRunLiveTest: () -> Unit,
+    onToggleDesignBasis: () -> Unit
 ) {
+    // Primary On-Demand Live Test Card
+    LiveTestActionCard(
+        isTesting = isTesting,
+        testProgress = testProgress,
+        testStageLabel = testStageLabel,
+        result = liveTestResult,
+        onRunLiveTest = onRunLiveTest
+    )
+
     HeroHealthCard(
         snapshot = snapshot,
         effectiveHealthPct = effectiveHealthPct,
@@ -465,34 +513,200 @@ private fun OverviewTab(
 
     // Pixel 6 Pro Diagnostics
     InsightsCard(snapshot = snapshot, effectiveHealthPct = effectiveHealthPct)
+}
 
-    Button(
-        onClick = onSaveCheckIn,
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = AccentPeach,
-            contentColor = BgDeep
-        )
+@Composable
+private fun LiveTestActionCard(
+    isTesting: Boolean,
+    testProgress: Float,
+    testStageLabel: String,
+    result: LiveTestResult?,
+    onRunLiveTest: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = CardSurface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                1.dp,
+                if (isTesting) AccentPeach else BorderSubtle,
+                RoundedCornerShape(20.dp)
+            )
     ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Instant Battery Health Test",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = "15-second live scan across capacity, voltage sag, cycles & thermals",
+                        fontSize = 12.sp,
+                        color = TextMuted
+                    )
+                }
+            }
+
+            if (isTesting) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LinearProgressIndicator(
+                        progress = { testProgress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(999.dp)),
+                        color = AccentPeach,
+                        trackColor = CardElevated
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = testStageLabel,
+                            fontSize = 12.sp,
+                            color = AccentPeach,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "${(testProgress * 100).roundToInt()}%",
+                            fontSize = 12.sp,
+                            color = TextPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            } else {
+                Button(
+                    onClick = onRunLiveTest,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AccentPeach,
+                        contentColor = BgDeep
+                    )
+                ) {
+                    Text(
+                        text = if (result == null) "Run Live Health Test (15s)" else "Re-Run Live Health Test (15s)",
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(vertical = 4.dp)
+                    )
+                }
+            }
+
+            if (result != null && !isTesting) {
+                val resultColor = when {
+                    result.finalHealthPercent >= 85f -> GoodEmerald
+                    result.finalHealthPercent >= 75f -> WarnAmber
+                    else -> AlertCoral
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(CardElevated)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "LIVE TEST VERDICT",
+                            fontSize = 11.sp,
+                            letterSpacing = 1.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextMuted
+                        )
+                        Text(
+                            text = "${result.finalHealthPercent.roundToInt()}% • ${healthRatingLabel(result.finalHealthPercent)}",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = resultColor
+                        )
+                    }
+
+                    ParameterRow(
+                        label = "Capacity Retention",
+                        detail = "${result.estimatedFullMah} / ${result.designCapacityMah} mAh",
+                        score = "${result.capacityScorePct.roundToInt()}%"
+                    )
+                    ParameterRow(
+                        label = "Voltage & Stability",
+                        detail = String.format(
+                            Locale.US,
+                            "%.3f V (±%d mV sag)",
+                            result.avgVoltageMv / 1000f,
+                            result.voltageSpreadMv
+                        ),
+                        score = "${result.voltageScorePct.roundToInt()}%"
+                    )
+                    ParameterRow(
+                        label = "Cycle Wear",
+                        detail = result.cycleCount?.let { "$it cycles recorded" } ?: "Not exposed by OS",
+                        score = result.cycleScorePct?.let { "${it.roundToInt()}%" } ?: "N/A"
+                    )
+                    ParameterRow(
+                        label = "Thermal Health",
+                        detail = String.format(
+                            Locale.US,
+                            "%.1f °C (%+.1f °C drift)",
+                            result.avgTempC,
+                            result.tempDeltaC
+                        ),
+                        score = "${result.thermalScorePct.roundToInt()}%"
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ParameterRow(
+    label: String,
+    detail: String,
+    score: String
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = label, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+            Text(text = detail, fontSize = 11.sp, color = TextMuted)
+        }
         Text(
-            text = "Save Health Check-In",
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(vertical = 4.dp)
+            text = score,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            color = AccentPeach
         )
     }
 }
 
 @Composable
 private fun CalibrateAndLogTab(
-    snapshot: BatterySnapshot,
     session: ChargeSessionState,
     history: List<HealthHistoryEntry>,
     onStartSession: () -> Unit,
     onFinishSession: () -> Unit,
     onClearHistory: () -> Unit
 ) {
-    // Precision Charge Calibration Card
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = CardSurface,
@@ -513,7 +727,7 @@ private fun CalibrateAndLogTab(
 
             if (!session.isActive) {
                 Text(
-                    text = "Measures exact mAh added by the fuel gauge across a real charge. Plug in your Pixel 6 Pro, start a session, and let it gain at least +10% (20% → 85% gives the tightest reading).",
+                    text = "For long-term lab-grade accuracy, plug in your Pixel 6 Pro and let it gain at least +10% (20% → 85% ideal). Saved calibrations also refine your Live 15s Test score.",
                     fontSize = 13.sp,
                     color = TextMuted,
                     lineHeight = 18.sp
@@ -597,7 +811,6 @@ private fun CalibrateAndLogTab(
         }
     }
 
-    // History Log
     val formatter = remember { SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.US) }
 
     Surface(
@@ -638,7 +851,7 @@ private fun CalibrateAndLogTab(
 
             if (history.isEmpty()) {
                 Text(
-                    text = "No check-ins yet. Save a check-in from Overview or finish a calibration charge to build your wear history.",
+                    text = "No tests logged yet. Run a Live 15s Health Test or finish a calibration charge to track degradation over time.",
                     fontSize = 12.sp,
                     color = TextMuted,
                     lineHeight = 17.sp
@@ -787,7 +1000,6 @@ private fun HeroHealthCard(
                 }
             }
 
-            // 80% Replacement Threshold Bar
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -820,7 +1032,6 @@ private fun HeroHealthCard(
                 }
             }
 
-            // Toggle Pixel 6 Pro Typical (5003 mAh) vs Rated (4905 mAh)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()

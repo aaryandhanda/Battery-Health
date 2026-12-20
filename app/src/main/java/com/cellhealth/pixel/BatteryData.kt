@@ -44,6 +44,24 @@ data class BatterySnapshot(
     val androidVersion: String = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
 )
 
+data class LiveTestResult(
+    val finalHealthPercent: Float,
+    val estimatedFullMah: Int,
+    val designCapacityMah: Int,
+    val capacityScorePct: Float,
+    val voltageScorePct: Float,
+    val avgVoltageMv: Int,
+    val voltageSpreadMv: Int,
+    val cycleScorePct: Float?,
+    val cycleCount: Int?,
+    val thermalScorePct: Float,
+    val avgTempC: Float,
+    val tempDeltaC: Float,
+    val avgCurrentMa: Float,
+    val sampleCount: Int,
+    val timestampMs: Long
+)
+
 data class ChargeSessionState(
     val isActive: Boolean = false,
     val startLevelPercent: Int = 0,
@@ -73,6 +91,114 @@ data class HealthHistoryEntry(
     val temperatureC: Float,
     val source: String
 )
+
+/**
+ * Computes an on-the-spot multi-parameter battery health score from a burst of
+ * 30 live hardware samples collected over 15 seconds.
+ */
+object LiveBatteryAnalyzer {
+
+    fun analyze(
+        samples: List<BatterySnapshot>,
+        calibratedAvgMah: Int?
+    ): LiveTestResult {
+        val valid = samples.ifEmpty { listOf(BatterySnapshot()) }
+        val designMah = valid.last().designCapacityMah
+
+        // 1. Smoothed coulomb-counter full capacity estimate
+        val capacityEstimates = valid.mapNotNull { it.instantEstimatedFullMah }
+        val liveAvgFullMah = if (capacityEstimates.isNotEmpty()) {
+            capacityEstimates.average().roundToInt()
+        } else {
+            calibratedAvgMah ?: designMah
+        }
+        val blendedFullMah = if (calibratedAvgMah != null && capacityEstimates.isNotEmpty()) {
+            ((liveAvgFullMah * 0.65) + (calibratedAvgMah * 0.35)).roundToInt()
+        } else {
+            liveAvgFullMah
+        }
+        val capacityScorePct = ((blendedFullMah.toFloat() / designMah.toFloat()) * 100f)
+            .coerceIn(40f, 100f)
+
+        // 2. Voltage curve vs SoC + voltage sag stability
+        val voltages = valid.map { it.voltageMv }.filter { it > 2500 }
+        val avgVoltageMv = if (voltages.isNotEmpty()) voltages.average().roundToInt() else 3900
+        val voltageSpreadMv = if (voltages.size >= 2) {
+            (voltages.maxOrNull() ?: avgVoltageMv) - (voltages.minOrNull() ?: avgVoltageMv)
+        } else {
+            0
+        }
+        val avgLevel = valid.map { it.levelPercent }.average().toFloat().coerceIn(0f, 100f)
+        val expectedMv = expectedHealthyVoltageMv(avgLevel, valid.last().isCharging)
+        val voltageDeficitMv = (expectedMv - avgVoltageMv).coerceAtLeast(0f)
+        val sagPenalty = ((voltageSpreadMv - 35).coerceAtLeast(0) * 0.12f).coerceAtMost(15f)
+        val deficitPenalty = (voltageDeficitMv * 0.06f).coerceAtMost(25f)
+        val voltageScorePct = (100f - deficitPenalty - sagPenalty).coerceIn(55f, 100f)
+
+        // 3. Kernel cycle count retention curve (Pixel rated ~80% at 800 cycles)
+        val cycleCount = valid.lastNotNullOrNull { it.cycleCount }
+        val cycleScorePct = cycleCount?.let { cycles ->
+            (100f - (cycles * 0.025f)).coerceIn(55f, 100f)
+        }
+
+        // 4. Thermal & OS health status check
+        val temps = valid.map { it.temperatureC }
+        val avgTempC = temps.average().toFloat()
+        val tempDeltaC = (temps.last() - temps.first())
+        val systemHealthy = valid.last().systemHealthLabel.equals("Good", ignoreCase = true)
+        var thermalScore = 100f
+        if (!systemHealthy) thermalScore -= 25f
+        if (avgTempC > 36f) thermalScore -= ((avgTempC - 36f) * 3.5f)
+        if (tempDeltaC > 1.5f) thermalScore -= ((tempDeltaC - 1.5f) * 5f)
+        val thermalScorePct = thermalScore.coerceIn(50f, 100f)
+
+        // Weighted fusion (redistribute cycle weight if kernel counter unavailable)
+        val finalHealthPct = if (cycleScorePct != null) {
+            (capacityScorePct * 0.55f) +
+                (voltageScorePct * 0.20f) +
+                (cycleScorePct * 0.15f) +
+                (thermalScorePct * 0.10f)
+        } else {
+            (capacityScorePct * 0.65f) +
+                (voltageScorePct * 0.23f) +
+                (thermalScorePct * 0.12f)
+        }.coerceIn(40f, 100f)
+
+        val avgCurrentMa = valid.map { it.currentNowMa }.average().toFloat()
+
+        return LiveTestResult(
+            finalHealthPercent = finalHealthPct,
+            estimatedFullMah = blendedFullMah,
+            designCapacityMah = designMah,
+            capacityScorePct = capacityScorePct,
+            voltageScorePct = voltageScorePct,
+            avgVoltageMv = avgVoltageMv,
+            voltageSpreadMv = voltageSpreadMv,
+            cycleScorePct = cycleScorePct,
+            cycleCount = cycleCount,
+            thermalScorePct = thermalScorePct,
+            avgTempC = avgTempC,
+            tempDeltaC = tempDeltaC,
+            avgCurrentMa = avgCurrentMa,
+            sampleCount = valid.size,
+            timestampMs = System.currentTimeMillis()
+        )
+    }
+
+    private fun expectedHealthyVoltageMv(levelPct: Float, isCharging: Boolean): Float {
+        // Standard 4.4V high-voltage Li-ion nominal curve for Pixel 6 Pro
+        val baseMv = 3550f + (levelPct / 100f) * 760f
+        return if (isCharging) baseMv + 90f else baseMv
+    }
+
+    private inline fun <T, R> List<T>.lastNotNullOrNull(selector: (T) -> R?): R? {
+        for (i in lastIndex downTo 0) {
+            val v = selector(this[i])
+            if (v != null) return v
+        }
+        return null
+    }
+}
 
 class BatteryTelemetryReader(private val context: Context) {
 
@@ -181,7 +307,6 @@ class BatteryTelemetryReader(private val context: Context) {
         }
         val etaToFull = if (isCharging && levelPct < 100 && rateMa > 120f) {
             val neededMah = ((1.0f - levelPct / 100f) * effectiveFull).coerceAtLeast(0f)
-            // Account for CV taper above 80%
             ((neededMah / rateMa) * 72f).roundToInt().coerceIn(1, 720)
         } else {
             null
