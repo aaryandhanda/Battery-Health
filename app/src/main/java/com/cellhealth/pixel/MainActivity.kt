@@ -110,7 +110,7 @@ fun CellHealthApp(
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by remember { mutableIntStateOf(0) } // 0 = Live Test, 1 = Usage Time, 2 = Calibrate
     var useRatedCapacity by remember { mutableStateOf(storage.getUseRatedCapacity()) }
     var snapshot by remember { mutableStateOf(reader.readSnapshot(useRatedCapacity)) }
     var calibratedAvgMah by remember { mutableStateOf(storage.getCalibratedAverageMah()) }
@@ -118,7 +118,6 @@ fun CellHealthApp(
     var history by remember { mutableStateOf(storage.getHistory()) }
     var session by remember { mutableStateOf(ChargeSessionState()) }
 
-    // Live 15-second on-demand battery test state
     var isTesting by remember { mutableStateOf(false) }
     var testProgress by remember { mutableFloatStateOf(0f) }
     var testStageLabel by remember { mutableStateOf("Ready to scan") }
@@ -151,7 +150,7 @@ fun CellHealthApp(
         scope.launch {
             isTesting = true
             testProgress = 0f
-            val totalSamples = 30 // 30 samples x 500ms = 15 seconds
+            val totalSamples = 30
             val samples = ArrayList<BatterySnapshot>(totalSamples)
 
             for (i in 1..totalSamples) {
@@ -160,7 +159,7 @@ fun CellHealthApp(
                 snapshot = sample
                 testProgress = i.toFloat() / totalSamples.toFloat()
                 testStageLabel = when {
-                    i <= 8 -> "Sampling coulomb counter (${i}/${totalSamples})..."
+                    i <= 8 -> "Sampling coulomb counter ($i/$totalSamples)..."
                     i <= 16 -> "Analyzing voltage curve & load sag..."
                     i <= 23 -> "Reading kernel cycle count & current..."
                     else -> "Checking thermal stability & computing health..."
@@ -218,7 +217,6 @@ fun CellHealthApp(
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Top Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -244,15 +242,14 @@ fun CellHealthApp(
                 )
             }
 
-            // Segmented Tab Switcher
             TabSwitcher(
                 selectedTab = selectedTab,
                 sessionActive = session.isActive,
                 onSelect = { selectedTab = it }
             )
 
-            if (selectedTab == 0) {
-                OverviewTab(
+            when (selectedTab) {
+                0 -> OverviewTab(
                     snapshot = snapshot,
                     effectiveHealthPct = effectiveHealthPct,
                     effectiveFullMah = effectiveFullMah,
@@ -272,8 +269,12 @@ fun CellHealthApp(
                         snapshot = reader.readSnapshot(next)
                     }
                 )
-            } else {
-                CalibrateAndLogTab(
+                1 -> UsageTimeTab(
+                    snapshot = snapshot,
+                    effectiveFullMah = effectiveFullMah ?: snapshot.designCapacityMah,
+                    effectiveHealthPct = effectiveHealthPct ?: 100f
+                )
+                else -> CalibrateAndLogTab(
                     session = session,
                     history = history,
                     onStartSession = {
@@ -354,7 +355,8 @@ private fun TabSwitcher(
     ) {
         val tabs = listOf(
             "Live Test",
-            if (sessionActive) "Calibrate • Live" else "Calibrate & Log"
+            "Usage Time",
+            if (sessionActive) "Calibrate •" else "Calibrate"
         )
         tabs.forEachIndexed { index, title ->
             val selected = selectedTab == index
@@ -369,7 +371,7 @@ private fun TabSwitcher(
             ) {
                 Text(
                     text = title,
-                    fontSize = 13.sp,
+                    fontSize = 12.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                     color = if (selected) TextPrimary else TextMuted
                 )
@@ -393,7 +395,6 @@ private fun OverviewTab(
     onRunLiveTest: () -> Unit,
     onToggleDesignBasis: () -> Unit
 ) {
-    // Primary On-Demand Live Test Card
     LiveTestActionCard(
         isTesting = isTesting,
         testProgress = testProgress,
@@ -411,7 +412,6 @@ private fun OverviewTab(
         onToggleDesignBasis = onToggleDesignBasis
     )
 
-    // Charging ETA banner when charging
     if (snapshot.isCharging && (snapshot.etaTo80Minutes != null || snapshot.etaToFullMinutes != null)) {
         Surface(
             shape = RoundedCornerShape(16.dp),
@@ -454,7 +454,6 @@ private fun OverviewTab(
         }
     }
 
-    // 2x2 Telemetry Grid
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -504,14 +503,12 @@ private fun OverviewTab(
         )
     }
 
-    // Live Wattage Sparkline
     LivePowerChartCard(
         samples = wattHistory,
         isCharging = snapshot.isCharging,
         currentWatts = snapshot.powerWatts
     )
 
-    // Pixel 6 Pro Diagnostics
     InsightsCard(snapshot = snapshot, effectiveHealthPct = effectiveHealthPct)
 }
 
@@ -538,24 +535,18 @@ private fun LiveTestActionCard(
             modifier = Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Instant Battery Health Test",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = TextPrimary
-                    )
-                    Text(
-                        text = "15-second live scan across capacity, voltage sag, cycles & thermals",
-                        fontSize = 12.sp,
-                        color = TextMuted
-                    )
-                }
+            Column {
+                Text(
+                    text = "Instant Battery Health Test",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary
+                )
+                Text(
+                    text = "15-second live scan across capacity, voltage sag, cycles & thermals",
+                    fontSize = 12.sp,
+                    color = TextMuted
+                )
             }
 
             if (isTesting) {
@@ -727,7 +718,7 @@ private fun CalibrateAndLogTab(
 
             if (!session.isActive) {
                 Text(
-                    text = "For long-term lab-grade accuracy, plug in your Pixel 6 Pro and let it gain at least +10% (20% → 85% ideal). Saved calibrations also refine your Live 15s Test score.",
+                    text = "For long-term lab-grade accuracy, plug in your Pixel 6 Pro and let it gain at least +10% (20% → 85% ideal). Saved calibrations also refine your Live 15s Test and Usage Time estimates.",
                     fontSize = 13.sp,
                     color = TextMuted,
                     lineHeight = 18.sp

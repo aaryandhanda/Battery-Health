@@ -10,11 +10,12 @@ import kotlin.math.roundToInt
 
 /**
  * Verified Google Pixel 6 Pro battery specifications.
- * Typical capacity: 5003 mAh | Rated minimum capacity: 4905 mAh.
+ * Typical capacity: 5003 mAh | Rated minimum capacity: 4905 mAh | Nominal voltage: 3.88 V.
  */
 object Pixel6ProSpecs {
     const val TYPICAL_CAPACITY_MAH = 5003
     const val RATED_CAPACITY_MAH = 4905
+    const val NOMINAL_VOLTAGE_V = 3.88f
     const val MODEL_LABEL = "Google Pixel 6 Pro"
     const val EXTRA_CYCLE_COUNT_KEY = "android.os.extra.CYCLE_COUNT"
     const val PLUGGED_DOCK = 8
@@ -92,10 +93,6 @@ data class HealthHistoryEntry(
     val source: String
 )
 
-/**
- * Computes an on-the-spot multi-parameter battery health score from a burst of
- * 30 live hardware samples collected over 15 seconds.
- */
 object LiveBatteryAnalyzer {
 
     fun analyze(
@@ -105,7 +102,6 @@ object LiveBatteryAnalyzer {
         val valid = samples.ifEmpty { listOf(BatterySnapshot()) }
         val designMah = valid.last().designCapacityMah
 
-        // 1. Smoothed coulomb-counter full capacity estimate
         val capacityEstimates = valid.mapNotNull { it.instantEstimatedFullMah }
         val liveAvgFullMah = if (capacityEstimates.isNotEmpty()) {
             capacityEstimates.average().roundToInt()
@@ -120,7 +116,6 @@ object LiveBatteryAnalyzer {
         val capacityScorePct = ((blendedFullMah.toFloat() / designMah.toFloat()) * 100f)
             .coerceIn(40f, 100f)
 
-        // 2. Voltage curve vs SoC + voltage sag stability
         val voltages = valid.map { it.voltageMv }.filter { it > 2500 }
         val avgVoltageMv = if (voltages.isNotEmpty()) voltages.average().roundToInt() else 3900
         val voltageSpreadMv = if (voltages.size >= 2) {
@@ -135,13 +130,11 @@ object LiveBatteryAnalyzer {
         val deficitPenalty = (voltageDeficitMv * 0.06f).coerceAtMost(25f)
         val voltageScorePct = (100f - deficitPenalty - sagPenalty).coerceIn(55f, 100f)
 
-        // 3. Kernel cycle count retention curve (Pixel rated ~80% at 800 cycles)
         val cycleCount = valid.lastNotNullOrNull { it.cycleCount }
         val cycleScorePct = cycleCount?.let { cycles ->
             (100f - (cycles * 0.025f)).coerceIn(55f, 100f)
         }
 
-        // 4. Thermal & OS health status check
         val temps = valid.map { it.temperatureC }
         val avgTempC = temps.average().toFloat()
         val tempDeltaC = (temps.last() - temps.first())
@@ -152,7 +145,6 @@ object LiveBatteryAnalyzer {
         if (tempDeltaC > 1.5f) thermalScore -= ((tempDeltaC - 1.5f) * 5f)
         val thermalScorePct = thermalScore.coerceIn(50f, 100f)
 
-        // Weighted fusion (redistribute cycle weight if kernel counter unavailable)
         val finalHealthPct = if (cycleScorePct != null) {
             (capacityScorePct * 0.55f) +
                 (voltageScorePct * 0.20f) +
@@ -186,7 +178,6 @@ object LiveBatteryAnalyzer {
     }
 
     private fun expectedHealthyVoltageMv(levelPct: Float, isCharging: Boolean): Float {
-        // Standard 4.4V high-voltage Li-ion nominal curve for Pixel 6 Pro
         val baseMv = 3550f + (levelPct / 100f) * 760f
         return if (isCharging) baseMv + 90f else baseMv
     }
